@@ -109,31 +109,63 @@ export async function waitForDeployment({
   }
 }
 
-/** Polls the health URL until its body contains the expected version. */
+/**
+ * A network error with fetch's `cause` (the TLS or DNS reason): undici's own
+ * message is only "fetch failed".
+ */
+export function networkError(err) {
+  const cause = err?.cause;
+  if (!cause) return err.message;
+  const reason = cause.message || cause.code || String(cause);
+  const code = cause.code && !reason.includes(cause.code) ? ` [${cause.code}]` : "";
+  return `${err.message}: ${reason}${code}`;
+}
+
+/**
+ * Polls the health URL until its body contains the expected version, and
+ * returns "served". With unreachable "unverified", a probe that never got an
+ * HTTP answer by the deadline returns "unreachable" instead of failing, so
+ * the caller's own proof from another vantage decides (FACT-2316).
+ */
 export async function waitForVersion({
   healthUrl,
   expectedVersion,
   deadline,
+  unreachable = "fail",
   fetchImpl = fetch,
   sleep = defaultSleep,
   now = Date.now,
   pollMs = 5_000,
   log = console.log,
 }) {
+  const path = new URL(healthUrl).pathname;
   let last = "no answer yet";
+  let answered = false;
   for (;;) {
     try {
       const body = await request(fetchImpl, "GET", healthUrl, "");
+      answered = true;
       if (body.includes(expectedVersion)) {
-        log(`${new URL(healthUrl).pathname} serves ${expectedVersion}`);
-        return;
+        log(`${path} serves ${expectedVersion}`);
+        return "served";
       }
       last = `answered without ${expectedVersion} (${body.length} bytes)`;
     } catch (err) {
-      last = err instanceof HttpError ? err.message : `unreachable (${err.message})`;
+      if (err instanceof HttpError) {
+        answered = true;
+        last = err.message;
+      } else {
+        const next = `unreachable (${networkError(err)})`;
+        if (next !== last) log(`${path}: ${next}`);
+        last = next;
+      }
     }
     if (now() + pollMs > deadline) {
-      throw new Error(`${new URL(healthUrl).pathname} never served ${expectedVersion}: last ${last}`);
+      if (!answered && unreachable === "unverified") {
+        log(`${path} never answered this runner: unverified, not failed (last ${last})`);
+        return "unreachable";
+      }
+      throw new Error(`${path} never served ${expectedVersion}: last ${last}`);
     }
     await sleep(pollMs);
   }
@@ -145,8 +177,10 @@ export async function deployAndProve({
   healthUrl = "",
   expectedVersion = "",
   wait = true,
+  versionProbeUnreachable = "fail",
   timeoutMs,
   setOutput = () => {},
+  setVersionProbe = () => {},
   ...io
 }) {
   if (!webhookUrl) throw new Error("no Coolify webhook URL");
@@ -156,6 +190,9 @@ export async function deployAndProve({
   }
   if (!wait && healthUrl) {
     throw new Error("health-url needs wait: a deploy that does not wait never polls it");
+  }
+  if (!["fail", "unverified"].includes(versionProbeUnreachable)) {
+    throw new Error("version-probe-unreachable must be fail or unverified");
   }
   const now = io.now ?? Date.now;
   const deadline = now() + timeoutMs;
@@ -168,7 +205,11 @@ export async function deployAndProve({
     return uuid;
   }
   await waitForDeployment({ ...io, base: coolifyBase(webhookUrl), token, uuid, deadline });
-  if (healthUrl) await waitForVersion({ ...io, healthUrl, expectedVersion, deadline });
+  if (healthUrl) {
+    setVersionProbe(
+      await waitForVersion({ ...io, healthUrl, expectedVersion, deadline, unreachable: versionProbeUnreachable }),
+    );
+  }
   return uuid;
 }
 
@@ -195,9 +236,13 @@ async function main() {
       healthUrl: env.HEALTH_URL ?? "",
       expectedVersion: env.EXPECTED_VERSION ?? "",
       wait: env.WAIT !== "false",
+      versionProbeUnreachable: env.VERSION_PROBE_UNREACHABLE || "fail",
       timeoutMs: budgetMs(env.TIMEOUT_MINUTES),
       setOutput: (uuid) => {
         if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `deployment-uuid=${uuid}\n`);
+      },
+      setVersionProbe: (probe) => {
+        if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `version-probe=${probe}\n`);
       },
     });
   } catch (err) {
