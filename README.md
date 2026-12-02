@@ -17,7 +17,7 @@ on: [push, pull_request]
 
 jobs:
   test:
-    uses: PracticalWorks/.github/.github/workflows/test.yml@v1.4.0
+    uses: PracticalWorks/.github/.github/workflows/test.yml@v1.5.0
 ```
 
 That checks out the repository, installs pnpm and Node 22, runs `pnpm install --frozen-lockfile`, then `pnpm lint` and `pnpm test`. Override any of them with `with:` (for example `test: pnpm vitest run`, or `runner: '["self-hosted"]'`). The sections below cover the other workflows and their inputs.
@@ -33,6 +33,7 @@ Always pin a tag, never `@main`. The tags so far:
 | `v1.2.0` | the merge of the v1.2.0 pull request | `coolify-deploy.yml` takes `environment` (and `deployment`), so an Infisical identity can trust one GitHub environment of the caller; the setup action takes `cache` |
 | `v1.3.0` | the merge of the v1.3.0 pull request | `coolify-deploy.yml` takes `wait` (false: post the webhook and exit, so the caller is billed seconds, not the wait) and `pre-deploy-run` (a shell step in the caller's checkout before the webhook, e.g. an env sync, instead of a separate job) |
 | `v1.4.0` | the merge of the v1.4.0 pull request | `image.yml` takes `build-args`, so a Dockerfile can receive the commit sha it was built from |
+| `v1.5.0` | the merge of the v1.5.0 pull request | `coolify-deploy.yml` takes `version-probe-unreachable` (`unverified`: a `health-url` this runner never reached ends green with the `version-probe` output `unreachable`) and logs the TLS or DNS reason of a failed probe |
 
 A release is a new tag on a commit of `main`. Existing tags are never moved or deleted, so a caller sees a change only when it bumps its pin. Do not pin `@main`.
 
@@ -95,7 +96,8 @@ The job goes green only when the deploy is live, not when Coolify accepts the we
 
 1. It posts the webhook with the bearer token and reads the deployment uuid from the answer (the `deployment-uuid` output).
 2. It polls `GET /api/v1/deployments/<uuid>` on the webhook URL's origin with the same token every 10 seconds, until Coolify reports `finished`. `failed`, `cancelled` or `cancelled-by-user` fails the job. A 4xx fails at once; an unreachable Coolify (a network drop, a 5xx) is retried six times in a row.
-3. If the caller passes `health-url` and `expected-version`, it polls `health-url` every 5 seconds until the body contains `expected-version`, for example the git sha the image was built from.
+3. If the caller passes `health-url` and `expected-version`, it polls `health-url` every 5 seconds until the body contains `expected-version`, for example the git sha the image was built from. A poll that gets no HTTP answer logs fetch's cause, such as an expired certificate or a DNS failure.
+4. If no poll got an HTTP answer by the timeout, the job fails, unless the caller passes `version-probe-unreachable: unverified`: then it ends green with the `version-probe` output `unreachable`, and the caller must prove the version from another vantage. An answer without `expected-version` always fails. A proven version sets `version-probe` to `served`.
 
 | Input | Default | Meaning |
 | --- | --- | --- |
@@ -105,6 +107,7 @@ The job goes green only when the deploy is live, not when Coolify accepts the we
 | `oidc-audience` | empty | `aud` of the GitHub OIDC token. Pass the audience the identity binds; the Infisical action's default is not ours |
 | `environment` | empty | GitHub environment the deploy job runs in. See below |
 | `deployment` | `true` | with `environment`, whether GitHub records a Deployment for the job. `false` for a caller that writes its own records |
+| `version-probe-unreachable` | `fail` | `unverified` ends the job green when `health-url` never answered this runner (network errors only), with `version-probe` = `unreachable` |
 | `wait` | `true` | `false` posts the webhook, outputs `deployment-uuid` and exits. Something off the runner must then watch the deployment; `health-url` is refused with it |
 | `pre-deploy-run` | empty | shell run in a checkout of the caller's commit, after the Infisical secrets are exported and Node 22 is set up, before the webhook |
 | `token-secret-name` | `COOLIFY_API_TOKEN` | the token now also authorizes the status polls, so it is required. It needs deploy and read scope |
@@ -113,7 +116,7 @@ The job goes green only when the deploy is live, not when Coolify accepts the we
 jobs:
   deploy:
     permissions: { contents: read, id-token: write }
-    uses: PracticalWorks/.github/.github/workflows/coolify-deploy.yml@v1.3.0
+    uses: PracticalWorks/.github/.github/workflows/coolify-deploy.yml@v1.5.0
     with:
       infisical-identity-id: <identity id>
       infisical-project-slug: <project slug>

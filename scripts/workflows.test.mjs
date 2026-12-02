@@ -74,3 +74,13 @@ test('image takes optional build-args and hands them to the build (FACT-2010)', 
   const build = image.slice(image.indexOf('uses: docker/build-push-action@'));
   assert.match(build, /\n {10}build-args: \$\{\{ inputs\.build-args \}\}\n/);
 });
+
+test('coolify-deploy can record an unreachable version probe as unverified (FACT-2316)', () => {
+  const block = input(deploy, 'version-probe-unreachable', 6);
+  assert.match(block, /required: false/);
+  assert.match(block, /type: string/);
+  assert.match(block, /default: fail/);
+  assert.match(deploy, /VERSION_PROBE_UNREACHABLE: \$\{\{ inputs\.version-probe-unreachable \}\}/);
+  assert.match(deploy, /\n {6}version-probe:\n[^\n]*\n {8}value: \$\{\{ jobs\.deploy\.outputs\.version-probe \}\}\n/);
+  assert.match(deploy, /\n {6}version-probe: \$\{\{ steps\.webhook\.outputs\.version-probe \}\}\n/);
+});

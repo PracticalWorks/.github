@@ -207,3 +207,58 @@ test("wait false refuses a health URL it would never poll", async () => {
     /health-url needs wait/,
   );
 });
+
+/** What undici throws when no HTTP answer came back: the reason is on `cause`. */
+function fetchFailed(message = "certificate has expired", code = "CERT_HAS_EXPIRED") {
+  return Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error(message), { code }) });
+}
+
+function probeRun(health, extra = {}) {
+  const { fetchImpl } = fakeFetch({
+    [POST]: [respond(200, { deployment_uuid: "dep-1" })],
+    [STATUS]: [respond(200, { status: "finished" })],
+    [HEALTH]: health,
+  });
+  const probe = [];
+  const lines = [];
+  const run = deployAndProve({
+    webhookUrl: WEBHOOK, token: TOKEN, healthUrl: "https://app.example.test/health",
+    expectedVersion: "abc123", timeoutMs: 120_000, setVersionProbe: (v) => probe.push(v),
+    fetchImpl, ...clock(), log: (line) => lines.push(line), ...extra,
+  });
+  return { run, probe, lines };
+}
+
+test("opted in, a probe that only ever fails to connect ends unreachable and logs the cause (FACT-2316)", async () => {
+  const { run, probe, lines } = probeRun([fetchFailed()], { versionProbeUnreachable: "unverified" });
+  assert.equal(await run, "dep-1");
+  assert.deepEqual(probe, ["unreachable"]);
+  assert.ok(lines.some((l) => l.includes("fetch failed: certificate has expired [CERT_HAS_EXPIRED]")), lines.join("\n"));
+});
+
+test("not opted in, the same unreachable probe fails as before, naming the cause (FACT-2316)", async () => {
+  const { run, probe } = probeRun([fetchFailed("getaddrinfo ENOTFOUND app.example.test", "ENOTFOUND")]);
+  await assert.rejects(run, /never served abc123: last unreachable \(fetch failed: getaddrinfo ENOTFOUND app\.example\.test\)$/);
+  assert.deepEqual(probe, []);
+});
+
+test("opted in, an HTTP answer with an older sha, or an HTTP error, still fails (FACT-2316)", async () => {
+  for (const answer of [respond(200, '{"version":"old"}'), respond(502, "bad gateway")]) {
+    const { run, probe } = probeRun([fetchFailed(), answer, fetchFailed()], { versionProbeUnreachable: "unverified" });
+    await assert.rejects(run, /never served abc123/);
+    assert.deepEqual(probe, []);
+  }
+});
+
+test("a served version reports version-probe served", async () => {
+  const { run, probe } = probeRun([respond(200, '{"version":"abc123"}')], { versionProbeUnreachable: "unverified" });
+  await run;
+  assert.deepEqual(probe, ["served"]);
+});
+
+test("refuses a version-probe-unreachable value it does not know", async () => {
+  await assert.rejects(
+    deployAndProve({ webhookUrl: WEBHOOK, token: TOKEN, versionProbeUnreachable: "pass", timeoutMs: 1 }),
+    /version-probe-unreachable must be fail or unverified/,
+  );
+});
